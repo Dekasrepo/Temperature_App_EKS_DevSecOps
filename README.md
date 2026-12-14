@@ -6,15 +6,15 @@ A small interactive Flask app (a browser UI plus a JSON API) deployed to Amazon 
 
 ```mermaid
 flowchart LR
-  A[git push to main] --> B[GitHub Actions]
+  A[Push to main] --> B[GitHub Actions]
   B --> C[Python CI: lint, tests, Bandit, pip-audit]
   C --> D[Build container image]
   D --> E[Trivy image scan]
   E --> F[Push immutable SHA tag to ECR]
   F --> G[Deploy to EKS with OIDC]
   G --> H[Pods on managed nodes]
-  G[AWS Load Balancer Controller] -->|watches Ingress and creates| H[ALB]
-  H --> F
+  I[AWS Load Balancer Controller] -->|watches Ingress and creates| J[ALB]
+  J --> H
 ```
 
 ## The app
