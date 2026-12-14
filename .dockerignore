@@ -1,0 +1,28 @@
+# Git and CI metadata
+.git
+.github
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Local configuration and credentials
+.env
+.env.*
+*.pem
+*.key
+.aws/
+
+# Files not required at runtime
+README.md
+test_app.py
+cluster.yaml
+K8/
+iam_policy.json
+Screenshot*.png
