@@ -1,352 +1,207 @@
-# Temperature Converter: Automated EKS Deployment with GitHub Actions
+# Temperature Converter: CI/CD Deployment to Amazon EKS
 
-A small interactive Flask app (a browser UI plus a JSON API) deployed to Amazon EKS behind an Application Load Balancer (ALB). GitHub Actions tests the code, builds the Docker image, pushes it to Amazon ECR, and rolls it out to the cluster. AWS authentication uses GitHub OIDC, so **no AWS access keys are stored in the repo**.
+A small Flask temperature-conversion application deployed to Amazon EKS. GitHub Actions runs Python checks, builds a container image, scans it with Trivy, pushes the image to Amazon ECR, and applies the Kubernetes resources.
 
-## How it fits together
+AWS authentication uses GitHub Actions OIDC. No long-lived AWS access keys are stored in the repository.
+
+## Architecture
 
 ```mermaid
 flowchart LR
-  A[git push to main] --> B[GitHub Actions]
-  B --> C[Test and scan]
-  C --> D[Build image and push to ECR]
-  D --> E[kubectl apply to EKS]
-  E --> F[Pods on managed nodes]
-  G[AWS Load Balancer Controller] -->|watches Ingress and creates| H[ALB]
-  H --> F
+  A[Pull request or push to main] --> B[GitHub Actions]
+  B --> C[Python CI: lint, tests, Bandit, pip-audit]
+  C -->|push to main only| D[Build container]
+  D --> E[Trivy image scan]
+  E -->|scan passes| F[Push immutable SHA tag to ECR]
+  F --> G[GitHub OIDC and AWS STS]
+  G --> H[Apply manifests to EKS]
+  H --> I[Deployment pods]
+  J[AWS Load Balancer Controller] --> K[Application Load Balancer]
+  K --> I
 ```
 
-## The app
+Pull requests run the Python CI checks only. Image build, image scanning, ECR push and EKS deployment run only after a successful push to `main`.
 
-| Path | What it does |
+## Application endpoints
+
+| Path | Purpose |
 |---|---|
-| `/` | Browser UI. Converts as you type between Celsius, Fahrenheit and Kelvin. |
-| `/api/convert?value=100&from=celsius&to=fahrenheit` | JSON API for any pair of the three units. |
-| `/convert?celsius=25` | Original endpoint, kept for backward compatibility. |
-| `/health` | JSON health check. |
+| `/` | Browser UI for Celsius, Fahrenheit and Kelvin conversion |
+| `/api/convert?value=100&from=celsius&to=fahrenheit` | JSON API |
+| `/convert?celsius=25` | Legacy conversion endpoint |
+| `/health` | Health check used by Kubernetes probes |
 
-Invalid input (not a number, NaN, or below absolute zero) returns a `400` with an `error` message.
+Invalid values, unsupported units and temperatures below absolute zero return HTTP 400.
 
-## Repository layout
+## Repository structure
 
-```
+```text
 .
-├── .github/
-│   └── workflows/
-│       └── eks.yaml            # CI/CD: test, build and push, deploy
+├── .dockerignore
+├── .github/workflows/eks.yaml
 ├── K8/
-│   ├── deployment.yaml         # runs the app as pods
-│   ├── service.yaml            # stable in-cluster networking for the pods
-│   └── ingress.yaml            # asks the ALB controller for a public ALB
-├── app.py                      # Flask application (UI and API in one file)
-├── cluster.yaml                # eksctl cluster definition
-├── Dockerfile                  # builds the image, runs gunicorn
-├── iam_policy.json             # IAM policy for the ALB controller (used in step 6)
-├── README.md
-├── requirements.txt            # flask and gunicorn
-└── test_app.py                 # pytest tests, run in CI
+│   ├── deployment.yaml
+│   ├── ingress.yaml
+│   └── service.yaml
+├── app.py
+├── cluster.yaml
+├── Dockerfile
+├── iam_policy.json
+├── requirements.txt
+└── test_app.py
 ```
 
-## Prerequisites
+## CI checks
 
-- An AWS account on the **Paid plan**. The Free plan blocks instance types such as `t3.medium`, and node group creation fails with "not eligible for Free Tier".
-- Locally: `aws` CLI v2, `eksctl` (recent enough to support the Kubernetes version in `cluster.yaml`), `kubectl`, `helm`, `docker`.
-- One region everywhere. This guide uses `eu-west-3`. A region mismatch between commands is a common cause of confusing errors.
-- Worker nodes of **`t3.medium` or larger**. A `t3.micro` allows only about 4 pods, which the mandatory system pods alone fill up.
-- **Replace every placeholder** (anything in angle brackets such as `<OWNER>`) with a real value before running a command. The commands below read your AWS account ID from a variable so you never have to type it.
+The CI job runs for pull requests and pushes to `main`:
 
-> **Two different OIDC providers are involved, and they are easy to confuse.**
-> GitHub's lets the *pipeline* get AWS credentials. The cluster's own lets *pods* (such as the ALB controller) get AWS credentials.
+- **Flake8:** lint and common Python errors.
+- **Pytest:** application and conversion tests.
+- **Bandit:** static analysis of the Flask application.
+- **pip-audit:** checks pinned Python dependencies for known vulnerabilities.
 
-## One-time setup (run in this order)
-
-Each step depends on the one before it. The ALB controller needs the cluster, so it comes after cluster creation.
-
-Run this once in the terminal session you will use for the steps below:
+Run them locally:
 
 ```bash
-export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-echo "$ACCOUNT_ID"      # should print your 12-digit account ID
+python -m pip install -r requirements.txt
+python -m pip install flake8 pytest bandit pip-audit
+flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+flake8 . --count --max-complexity=10 --max-line-length=127 --statistics
+pytest
+bandit -r app.py -lll
+pip-audit -r requirements.txt
 ```
 
-### 1. Register GitHub as an identity provider in IAM
+## Container build and security
 
-Once per AWS account. Skip it if the provider already exists.
+The Docker image:
+
+- Uses the slim Python 3.12 base image.
+- Installs only the pinned application dependencies.
+- Runs Gunicorn as a non-root user (UID 10001).
+- Excludes Git metadata, CI files, local credentials, tests and infrastructure files through `.dockerignore`.
+- Writes application logs to stdout/stderr.
+
+Trivy scans the built image before it is pushed to ECR. The pipeline fails on fixable HIGH or CRITICAL vulnerabilities. ECR image tags use the full Git commit SHA rather than `latest`, so each deployment refers to a specific build.
+
+## Kubernetes hardening
+
+The Deployment manifest includes:
+
+- Non-root pod and container execution.
+- RuntimeDefault seccomp profile.
+- Dropped Linux capabilities and disabled privilege escalation.
+- Read-only container root filesystem, with a small in-memory `/tmp` mount for runtime temporary files.
+- Startup, readiness and liveness probes using `/health`.
+- CPU and memory requests/limits.
+- Rolling updates with zero unavailable replicas during a normal rollout.
+
+The manifest expects the `IMAGE_URI` environment variable to contain the complete ECR image URI. The GitHub Actions workflow passes the exact image URI produced by the build job into the manifest before applying it.
+
+## AWS and EKS setup
+
+This repository's deployment workflow expects the following resources to exist already:
+
+1. An ECR repository named `temp-converter-api` in `eu-west-3`.
+2. An EKS cluster named `my-eks-cluster` in `eu-west-3`.
+3. A namespace named `temp-app`.
+4. A GitHub OIDC provider and two IAM roles:
+   - `temperature_app_ecr` for ECR authentication and image push.
+   - `temperature_app_eks` for EKS access and Kubernetes deployment.
+5. An AWS Load Balancer Controller installed in the cluster, with its own IAM role and policy.
+6. The pipeline IAM role mapped to the Kubernetes namespace through an EKS access entry and access policy.
+
+The IAM trust policies should restrict the GitHub OIDC subject to this repository and the `main` branch, with `aud` set to `sts.amazonaws.com`.
+
+The role ARNs in the workflow currently refer to the AWS account used when this project was configured. If you fork the repository or use a different AWS account, replace those role ARNs and confirm the region, cluster name and ECR repository before enabling deployment.
+
+### Cluster creation
+
+The supplied `cluster.yaml` uses eksctl to create the cluster and managed node group. Review the Kubernetes version, region, availability zones, instance type and capacity against current EKS support and your AWS budget before creating resources.
 
 ```bash
-aws iam create-open-id-connect-provider \
-  --url https://token.actions.githubusercontent.com \
-  --client-id-list sts.amazonaws.com \
-  --thumbprint-list 6938fd4d98bab03faadb97b34396831e3780aea1
-```
-
-### 2. Create the IAM role the pipeline assumes
-
-This guide calls the role `temperature_app_eks`. The pattern is the same as any GitHub OIDC role:
-
-- **Trust policy:** principal is the GitHub OIDC provider, `aud` is `sts.amazonaws.com`, and `sub` is scoped to `repo:<OWNER>/<REPO>:ref:refs/heads/main`.
-- **Permissions:** push to ECR (`ecr:GetAuthorizationToken`, `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `ecr:PutImage`) and `eks:DescribeCluster`.
-
-### 3. Create the ECR repository
-
-```bash
-aws ecr create-repository \
-  --repository-name temp-converter-api \
-  --image-scanning-configuration scanOnPush=true \
-  --region eu-west-3
-```
-
-### 4. Create the cluster
-
-`cluster.yaml`:
-
-```yaml
-apiVersion: eksctl.io/v1alpha5
-kind: ClusterConfig
-
-metadata:
-  name: my-eks-cluster
-  region: eu-west-3
-  version: "1.36"
-
-availabilityZones: ["eu-west-3a", "eu-west-3b"]
-
-iam:
-  withOIDC: true          # creates the cluster's own OIDC provider (needed in step 6)
-
-managedNodeGroups:
-  - name: cicd-nodegroup
-    instanceType: t3.medium
-    desiredCapacity: 2
-    minSize: 1
-    maxSize: 3
-    volumeSize: 20
-    privateNetworking: true
-```
-
-```bash
-eksctl create cluster -f cluster.yaml     # takes 15-20 minutes
-kubectl get nodes                         # both nodes should be Ready
-```
-
-`eksctl` builds the VPC, subnets, NAT gateway, IAM roles and security groups, and updates your local kubeconfig. Use the same cluster name in every later command.
-
-### 5. Give the pipeline's role access inside the cluster
-
-IAM permission lets the pipeline *find* the cluster. Kubernetes has its own authorization, so without an access entry `kubectl` returns `Unauthorized`.
-
-The access entry is for the **pipeline's IAM role**. It has nothing to do with the ALB controller's service account.
-
-```bash
-# The namespace the app deploys into. Create it once, as the cluster admin.
+eksctl create cluster -f cluster.yaml
+kubectl get nodes
 kubectl create namespace temp-app
-
-aws eks create-access-entry \
-  --cluster-name my-eks-cluster \
-  --principal-arn arn:aws:iam::${ACCOUNT_ID}:role/temperature_app_eks \
-  --region eu-west-3
-
-aws eks associate-access-policy \
-  --cluster-name my-eks-cluster \
-  --principal-arn arn:aws:iam::${ACCOUNT_ID}:role/temperature_app_eks \
-  --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSEditPolicy \
-  --access-scope type=namespace,namespaces=temp-app \
-  --region eu-west-3
 ```
 
-The `namespaces` value must match the namespace in your manifests and workflow. Confirm the entry exists:
+EKS control plane, EC2 nodes, NAT gateways and load balancers incur charges. Delete resources when they are no longer needed.
 
-```bash
-aws eks list-access-entries --cluster-name my-eks-cluster --region eu-west-3
-```
+### AWS Load Balancer Controller
 
-### 6. Install the AWS Load Balancer Controller
+The controller watches Kubernetes Ingress resources and provisions the ALB. The repository includes `iam_policy.json` for the controller role. Install the controller once per cluster using the official AWS Load Balancer Controller instructions and verify that its pods are ready before applying the Ingress.
 
-The controller runs as pods in the cluster. It watches for `Ingress` resources and **creates the ALB itself** in response. Without it, an Ingress just sits there with no address.
+## Deployment flow
 
-This is done **once per cluster, by hand**. The pipeline does not install or manage it. Check first whether it is already running, and skip this step if it is:
+On a push to `main`, the workflow:
 
-```bash
-kubectl get deployment -n kube-system aws-load-balancer-controller    # 2/2 ready means it is installed
-```
+1. Runs Python CI checks.
+2. Assumes the ECR IAM role through GitHub OIDC.
+3. Builds the container and scans it with Trivy.
+4. Pushes the scanned image to ECR with the full commit SHA as its tag.
+5. Assumes the EKS deployment role through GitHub OIDC.
+6. Updates kubeconfig, renders the Deployment manifest with the exact image URI, and applies the Deployment, Service and Ingress.
+7. Waits for the Deployment rollout to complete.
 
-If you rebuild the cluster, repeat this step, because the new cluster has a new OIDC provider.
+The pipeline does not create the EKS cluster, ECR repository, IAM roles, namespace, or AWS Load Balancer Controller. Those are one-time prerequisites.
 
-**a. IAM policy.** Defines what the controller may do in AWS (create load balancers, target groups, and so on). The repo already contains `iam_policy.json`. To download a fresh copy, use the policy version that matches the controller release:
-
-```bash
-curl -o iam_policy.json https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/main/docs/install/iam_policy.json
-```
-
-Create the policy once per AWS account, and skip this command if it already exists:
-
-```bash
-aws iam create-policy \
-  --policy-name AWSLoadBalancerControllerIAMPolicy \
-  --policy-document file://iam_policy.json
-
-# Confirm it exists before the next step
-aws iam get-policy --policy-arn arn:aws:iam::${ACCOUNT_ID}:policy/AWSLoadBalancerControllerIAMPolicy
-```
-
-**b. IAM service account.** Kubernetes identities (service accounts) and AWS identities (IAM roles) are separate systems. This command creates an IAM role, attaches the policy to it, creates a Kubernetes service account, and links the two through the cluster's OIDC provider. Pods running as that service account get temporary AWS credentials for that role.
-
-```bash
-eksctl create iamserviceaccount \
-  --cluster my-eks-cluster \
-  --region eu-west-3 \
-  --namespace kube-system \
-  --name aws-load-balancer-controller \
-  --attach-policy-arn arn:aws:iam::${ACCOUNT_ID}:policy/AWSLoadBalancerControllerIAMPolicy \
-  --override-existing-serviceaccounts \
-  --approve
-```
-
-**c. Helm repo and install.** Helm is Kubernetes' package manager. The repo is where AWS publishes the controller's packaged manifests (a "chart"), and `helm install` unpacks them into your cluster.
-
-```bash
-VPC_ID=$(aws eks describe-cluster \
-  --name my-eks-cluster --region eu-west-3 \
-  --query "cluster.resourcesVpcConfig.vpcId" --output text)
-
-helm repo add eks https://aws.github.io/eks-charts
-helm repo update
-
-helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
-  --namespace kube-system \
-  --set clusterName=my-eks-cluster \
-  --set serviceAccount.create=false \
-  --set serviceAccount.name=aws-load-balancer-controller \
-  --set region=eu-west-3 \
-  --set vpcId="$VPC_ID"
-```
-
-`serviceAccount.create=false` is deliberate: `eksctl` already created the service account with the IAM link in step b.
-
-**d. Verify.**
-
-```bash
-kubectl get deployment -n kube-system aws-load-balancer-controller    # expect 2/2 ready
-```
-
-## Container requirements
-
-The container must run the app with **gunicorn, bound to `0.0.0.0`**, not with `python app.py`.
-
-`Dockerfile`:
-
-```dockerfile
-EXPOSE 8080
-CMD ["gunicorn", "--bind", "0.0.0.0:8080", "app:app"]
-```
-
-`requirements.txt` must list both packages:
-
-```
-flask==3.0.3
-gunicorn==22.0.0
-```
-
-- `0.0.0.0` means "accept connections from outside the container". The ALB sends traffic to the pod's IP address, so an app bound to `127.0.0.1` is unreachable and the ALB returns a 502.
-- `app:app` means "the variable `app` inside the file `app.py`".
-- gunicorn is the production server. Flask's built-in server prints a "development server" warning and is not meant for real traffic.
-
-## Deploy
-
-Push to `main`. The pipeline in `.github/workflows/eks.yaml` runs these stages in order, and each only starts if the previous one passed:
-
-1. **Test and scan:** lint, `pytest`, SAST (Bandit), dependency scan (`pip-audit`).
-2. **Build and push:** authenticate to AWS with OIDC, build the image, push it to ECR.
-3. **Deploy:** authenticate with OIDC, `kubectl apply -f K8/`, wait for the rollout.
-
-Optional: point the ALB's health check at the dedicated endpoint by adding this annotation to `K8/ingress.yaml`:
-
-```yaml
-metadata:
-  annotations:
-    alb.ingress.kubernetes.io/healthcheck-path: /health
-```
-
-## Verify
+## Verify the deployment
 
 ```bash
 kubectl get nodes
 kubectl get pods -n temp-app
 kubectl get svc -n temp-app
-kubectl get ingress -n temp-app     # ADDRESS shows the ALB DNS name after about 2-3 minutes
+kubectl get ingress -n temp-app
+kubectl rollout status deployment/temp-app -n temp-app
+```
 
+When the ALB address appears, test the endpoints:
+
+```bash
 curl http://<ALB_DNS_NAME>/health
 curl "http://<ALB_DNS_NAME>/api/convert?value=100&from=celsius&to=fahrenheit"
 ```
-Then open `http://<ALB_DNS_NAME>/` in a browser for the UI.
 
-![Temperature Conversion Application](<Screenshot 2026-10-09 at 10.22.01-1.png>)
-
-
-An empty `ADDRESS` means the ALB controller is not running, is not ready, or lacks IAM permission. Check `kubectl logs -n kube-system deployment/aws-load-balancer-controller`.
+Open `http://<ALB_DNS_NAME>/` to use the browser interface.
 
 ## Troubleshooting
 
-### 502 Bad Gateway from the ALB
+| Symptom | Check |
+|---|---|
+| Pipeline cannot assume AWS role | Verify the GitHub OIDC provider, audience and repository/branch subject in the IAM trust policy |
+| ECR push is denied | Check ECR permissions on the `temperature_app_ecr` role and that the repository exists in the configured region |
+| `kubectl` is Unauthorized or Forbidden | Check the EKS access entry, associated access policy and `temp-app` namespace scope |
+| Pods fail to start | Inspect `kubectl describe pod` and `kubectl logs`; confirm the image URI exists and the container listens on port 8080 |
+| Readiness or liveness probe fails | Check `/health` from inside the pod and inspect application logs |
+| Ingress has no ALB address | Check AWS Load Balancer Controller pod status, logs, IAM role and subnet tags |
+| Trivy blocks the image | Review the reported package and CVE; update dependencies or the base image rather than suppressing findings without review |
 
-A 502 means the ALB is working but the pods behind it are not giving it a valid response. The pods can show `Running` and still cause this.
-
-**1. Check the pods and their logs.**
+Useful commands:
 
 ```bash
 kubectl get pods -n temp-app -o wide
-kubectl logs -n temp-app deploy/temp-app --tail=20
+kubectl describe deployment temp-app -n temp-app
+kubectl logs -n temp-app deployment/temp-app --tail=100
+kubectl logs -n kube-system deployment/aws-load-balancer-controller --tail=100
 ```
 
-| The log shows | Meaning |
-|---|---|
-| `Listening at: http://0.0.0.0:8080` (gunicorn) | The app is reachable. Look at target health in step 3. |
-| `Running on http://127.0.0.1:8080` and a "development server" warning | **This is the problem.** The container runs `python app.py` and listens only on loopback, so the ALB cannot reach it. |
+## Cleanup
 
-**2. Fix it.** Make sure the `Dockerfile` ends with the gunicorn `CMD` shown under **Container requirements**, that `requirements.txt` includes `gunicorn`, then push so the pipeline rebuilds and rolls out the image.
-
-**3. Check target health in AWS.** EC2 console, then Target Groups, select the group the controller created, then the **Targets** tab. The health status and its reason code show what the ALB is complaining about. New pods can take a minute or two to register, so a short burst of 502s right after a rollout is normal.
-
-> `kubectl port-forward` connects from inside the pod, so it works even when the app is bound to `127.0.0.1`. A successful port-forward does not prove the ALB can reach the app. The log line above is the reliable check.
-
-### Other common problems
-
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| Controller pods stuck `Pending`, "Too many pods" | Nodes too small (`t3.micro`) | Use `t3.medium` or larger |
-| Node group `CREATE_FAILED`, "not eligible for Free Tier" | AWS Free plan restriction | Upgrade to the Paid plan (not reversible) |
-| Ingress has no `ADDRESS` | Controller missing, not ready, or no IAM role | Check controller pods and logs (step 6) |
-| Pipeline `kubectl` returns `Unauthorized` | No access entry for the pipeline role | Step 5 |
-| Pipeline `kubectl` returns `Forbidden` for a namespace | Access policy scoped to a different namespace | Re-run `associate-access-policy` with the namespace the app deploys to (`temp-app`) |
-| `eksctl create iamserviceaccount` fails, "policy does not exist" | A placeholder such as `ACCOUNT_ID` was not replaced, or the policy was never created | Use the `${ACCOUNT_ID}` variable, confirm with `aws iam get-policy`, delete the failed CloudFormation stack, then retry |
-| New image pushed but pods unchanged | `:latest` tag leaves the manifest unchanged, so nothing rolls out | Tag images with `${{ github.sha }}` and set that tag in the Deployment |
-| `docker login` to ECR returns `400 Bad Request` | Token region differs from registry region | Use the same `--region` in both halves of the command |
-
-## Cleanup (cost control)
-
-The EKS control plane, nodes, NAT gateway and ALB all bill by the hour.
+The EKS control plane, nodes, NAT gateways and ALB can incur ongoing costs.
 
 ```bash
-kubectl delete -f K8/ingress.yaml                        # lets the controller delete the ALB first
+kubectl delete -f K8/ingress.yaml
 helm uninstall aws-load-balancer-controller -n kube-system
 eksctl delete cluster -f cluster.yaml
 ```
 
-Delete the Ingress **before** the cluster. Otherwise the ALB and its security groups can be orphaned and block VPC deletion. Afterwards, check for leftover Elastic IPs and NAT gateways, and delete old ECR images if you no longer need them.
+Delete the Ingress first and allow the controller to remove the ALB before deleting the cluster. Check for leftover NAT gateways, Elastic IPs, ECR images and other billable resources afterwards.
 
----
+## Technology stack
 
-## Tech stack
-
-AWS (EKS, ECR, ALB, IAM with OIDC), Kubernetes, Docker, GitHub Actions, eksctl, Helm, Python, Flask, gunicorn and pytest. Terraform is planned next.
+AWS EKS · Amazon ECR · Application Load Balancer · IAM · GitHub OIDC · GitHub Actions · Docker · Kubernetes · eksctl · Helm · Python · Flask · Gunicorn · pytest · Bandit · pip-audit · Trivy
 
 ## Author
 
-**Jane Obikwelu**
-
-Cloud and DevOps Engineer | Aspiring Solutions Architect
-
-This project is part of my hands-on work in cloud infrastructure and CI/CD automation: building, securing and operating containerized applications on AWS.
-
-- GitHub: [Dekasrepo](https://github.com/Dekasrepo)
-- LinkedIn: [Jane Obikwelu](https://www.linkedin.com/in/jane-obikwelu)
-- Email: janeobikwelu@gmail.com
+**Jane Obikwelu**  
+Cloud and DevOps Engineer | AWS | Kubernetes | CI/CD | DevSecOps
