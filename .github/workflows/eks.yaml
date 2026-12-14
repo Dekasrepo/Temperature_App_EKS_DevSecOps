@@ -1,10 +1,13 @@
-name: Deploy temperature on EKS
+name: Temperature app CI/CD to Amazon EKS
 
 on:
   push:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+
+permissions:
+  contents: read
 
 env:
   AWS_REGION: eu-west-3
@@ -13,111 +16,123 @@ env:
   K8S_NAMESPACE: temp-app
 
 jobs:
-  CI: 
+  ci:
+    name: Python quality and security checks
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    
     steps:
-      - name: Checkout code
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up python
+      - name: Set up Python
         uses: actions/setup-python@v5
-        with: 
-          python-version: '3.12'
-      
-      - name: Install dependencies and security tools
-        run:  |
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies and tools
+        run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install flake8
-          pip install pytest
-          pip install bandit
-          pip install pip-audit
+          pip install flake8 pytest bandit pip-audit
 
-      - name: Lint with flake8
-        run:  |
-           flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-           flake8 . --count --max-complexity=10 --max-line-length=127 --statistics 
-      
-      - name: Python test
-        run:  |
-          pytest
-      
-      - name: SAST scan
-        run: bandit -r . -lll
-      
-      - name: Run dependency scan
+      - name: Lint
+        run: |
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 . --count --max-complexity=10 --max-line-length=127 --statistics
+
+      - name: Run tests
+        run: pytest
+
+      - name: Scan Python source
+        run: bandit -r app.py -lll
+
+      - name: Audit Python dependencies
         run: pip-audit -r requirements.txt
 
   build-and-push:
+    name: Build, scan and push image
+    needs: ci
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: CI
-    permissions:
-      id-token: write
-      contents: read # Fixed: Required to check out repository code
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image_uri: ${{ steps.image.outputs.uri }}
     steps:
-      - name: Checkout code
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set Short SHA
-        run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
-
-      - name: Configure AWS credentials via OIDC
+      - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::988079434395:role/temperature_app_ecr
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Login to ECR
+      - name: Log in to Amazon ECR
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      # Fixed: Combined Build, Scan, and Push steps so variables stay in scope
-      - name: Build, Scan, and Push Image
-        env: 
+      - name: Define immutable image tag
+        id: image
+        env:
           ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
-          IMAGE_TAG: ${{ env.SHORT_SHA }}
         run: |
-          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          echo "uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
 
-  Deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Build container image
+        run: docker build --pull --tag "$IMAGE_URI" .
+
+      - name: Scan container image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.image.outputs.uri }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
+      - name: Push scanned image to Amazon ECR
+        run: docker push "$IMAGE_URI"
+
+  deploy:
+    name: Deploy to Amazon EKS
     needs: build-and-push
-    permissions:
-      id-token: write
-      contents: read
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      id-token: write
     steps:
-    - name: Set Short SHA
-      run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-    - name: Configure AWS credentials via OIDC
-      uses: aws-actions/configure-aws-credentials@v4
-      with:
-         role-to-assume: arn:aws:iam::988079434395:role/temperature_app_eks # Fixed: Adjusted name to match your active IAM Role
-         aws-region: ${{ env.AWS_REGION }}
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::988079434395:role/temperature_app_eks
+          aws-region: ${{ env.AWS_REGION }}
 
-    - name: update kubeconfig
-      run: |
-        aws eks update-kubeconfig \
-          --region $AWS_REGION \
-          --name $EKS_CLUSTER
-    
-    # Fixed: Corrected the image string assembly to use registry URI + Repo + Tag directly
-    - name: Deploy to EKS
-      run: |
-        ECR_REGISTRY="988079434395.dkr.ecr.$AWS_REGION.amazonaws.com"
-        
-        kubectl set image deployment/temp-app \
-          temp-app=$ECR_REGISTRY/$ECR_REPOSITORY:${{ env.SHORT_SHA }} \
-          -n $K8S_NAMESPACE
-          
-        kubectl rollout status deployment/temp-app \
-          -n $K8S_NAMESPACE \
-          --timeout=180s
+      - name: Configure kubectl
+        run: |
+          aws eks update-kubeconfig \
+            --region "$AWS_REGION" \
+            --name "$EKS_CLUSTER"
+
+      - name: Apply Kubernetes resources with the exact image built in this run
+        env:
+          IMAGE_URI: ${{ needs.build-and-push.outputs.image_uri }}
+        run: |
+          export IMAGE_URI
+          envsubst < K8/deployment.yaml | kubectl apply -f -
+          kubectl apply -f K8/service.yaml
+          kubectl apply -f K8/ingress.yaml
+
+      - name: Wait for deployment rollout
+        run: |
+          kubectl rollout status deployment/temp-app \
+            --namespace "$K8S_NAMESPACE" \
+            --timeout=180s

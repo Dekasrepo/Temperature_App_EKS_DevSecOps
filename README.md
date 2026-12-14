@@ -6,13 +6,15 @@ A small interactive Flask app (a browser UI plus a JSON API) deployed to Amazon 
 
 ```mermaid
 flowchart LR
-  A[git push to main] --> B[GitHub Actions]
-  B --> C[Test and scan]
-  C --> D[Build image and push to ECR]
-  D --> E[kubectl apply to EKS]
-  E --> F[Pods on managed nodes]
-  G[AWS Load Balancer Controller] -->|watches Ingress and creates| H[ALB]
-  H --> F
+  A[Push to main] --> B[GitHub Actions]
+  B --> C[Python CI: lint, tests, Bandit, pip-audit]
+  C --> D[Build container image]
+  D --> E[Trivy image scan]
+  E --> F[Push immutable SHA tag to ECR]
+  F --> G[Deploy to EKS with OIDC]
+  G --> H[Pods on managed nodes]
+  I[AWS Load Balancer Controller] -->|watches Ingress and creates| J[ALB]
+  J --> H
 ```
 
 ## The app
@@ -39,7 +41,8 @@ Invalid input (not a number, NaN, or below absolute zero) returns a `400` with a
 │   └── ingress.yaml            # asks the ALB controller for a public ALB
 ├── app.py                      # Flask application (UI and API in one file)
 ├── cluster.yaml                # eksctl cluster definition
-├── Dockerfile                  # builds the image, runs gunicorn
+├── Dockerfile                  # non-root Gunicorn container
+├── .dockerignore               # excludes local, CI and infrastructure files from image build context
 ├── iam_policy.json             # IAM policy for the ALB controller (used in step 6)
 ├── README.md
 ├── requirements.txt            # flask and gunicorn
@@ -230,21 +233,16 @@ kubectl get deployment -n kube-system aws-load-balancer-controller    # expect 2
 
 ## Container requirements
 
-The container must run the app with **gunicorn, bound to `0.0.0.0`**, not with `python app.py`.
+The container runs Gunicorn bound to **`0.0.0.0:8080`**, under a non-root UID (10001). The image installs the pinned dependencies, copies only `app.py` into the runtime image, and writes logs to stdout/stderr. `.dockerignore` keeps tests, Git metadata, CI configuration, infrastructure files and local credentials out of the build context.
 
-`Dockerfile`:
-
-```dockerfile
-EXPOSE 8080
-CMD ["gunicorn", "--bind", "0.0.0.0:8080", "app:app"]
-```
-
-`requirements.txt` must list both packages:
+The current `requirements.txt` pins:
 
 ```
-flask==3.0.3
+flask==3.1.3
 gunicorn==22.0.0
 ```
+
+The Kubernetes Deployment also runs as non-root, drops Linux capabilities, disables privilege escalation, uses a read-only root filesystem, and mounts a small in-memory `/tmp` directory for runtime temporary files.
 
 - `0.0.0.0` means "accept connections from outside the container". The ALB sends traffic to the pod's IP address, so an app bound to `127.0.0.1` is unreachable and the ALB returns a 502.
 - `app:app` means "the variable `app` inside the file `app.py`".
@@ -252,11 +250,14 @@ gunicorn==22.0.0
 
 ## Deploy
 
-Push to `main`. The pipeline in `.github/workflows/eks.yaml` runs these stages in order, and each only starts if the previous one passed:
+Push to `main`. The pipeline in `.github/workflows/eks.yaml` runs these stages in order:
 
-1. **Test and scan:** lint, `pytest`, SAST (Bandit), dependency scan (`pip-audit`).
-2. **Build and push:** authenticate to AWS with OIDC, build the image, push it to ECR.
-3. **Deploy:** authenticate with OIDC, `kubectl apply -f K8/`, wait for the rollout.
+1. **Python CI:** Flake8, `pytest`, Bandit and `pip-audit`. Pull requests run this stage only.
+2. **Build and scan:** authenticate to AWS with OIDC, build the container image, and scan it with Trivy. The pipeline fails on fixable HIGH or CRITICAL findings.
+3. **Push:** only after the image scan passes, push the image to ECR using the full Git commit SHA as its immutable tag.
+4. **Deploy:** authenticate with OIDC, render `K8/deployment.yaml` with the exact image URI produced by the build job, apply the Deployment, Service and Ingress, and wait for the rollout.
+
+The deployment job does not use the `latest` tag. It deploys the exact image that was built and scanned in the same workflow run.
 
 Optional: point the ALB's health check at the dedicated endpoint by adding this annotation to `K8/ingress.yaml`:
 
@@ -283,6 +284,15 @@ Then open `http://<ALB_DNS_NAME>/` in a browser for the UI.
 
 
 An empty `ADDRESS` means the ALB controller is not running, is not ready, or lacks IAM permission. Check `kubectl logs -n kube-system deployment/aws-load-balancer-controller`.
+
+The Deployment manifest uses `${IMAGE_URI}` as a template variable. The GitHub Actions workflow exports the image URI from the build job and renders the manifest with `envsubst` before applying it. For a manual deployment, export `IMAGE_URI` to a full ECR image URI first, then run:
+
+```bash
+export IMAGE_URI=988079434395.dkr.ecr.eu-west-3.amazonaws.com/temp-converter-api:<full-commit-sha>
+envsubst < K8/deployment.yaml | kubectl apply -f -
+kubectl apply -f K8/service.yaml
+kubectl apply -f K8/ingress.yaml
+```
 
 ## Troubleshooting
 
@@ -318,7 +328,7 @@ kubectl logs -n temp-app deploy/temp-app --tail=20
 | Pipeline `kubectl` returns `Unauthorized` | No access entry for the pipeline role | Step 5 |
 | Pipeline `kubectl` returns `Forbidden` for a namespace | Access policy scoped to a different namespace | Re-run `associate-access-policy` with the namespace the app deploys to (`temp-app`) |
 | `eksctl create iamserviceaccount` fails, "policy does not exist" | A placeholder such as `ACCOUNT_ID` was not replaced, or the policy was never created | Use the `${ACCOUNT_ID}` variable, confirm with `aws iam get-policy`, delete the failed CloudFormation stack, then retry |
-| New image pushed but pods unchanged | `:latest` tag leaves the manifest unchanged, so nothing rolls out | Tag images with `${{ github.sha }}` and set that tag in the Deployment |
+| New image pushed but pods unchanged | The Deployment image reference does not match the image built by CI | Confirm the workflow passes the full-SHA ECR image URI into the manifest and that the rollout completed |
 | `docker login` to ECR returns `400 Bad Request` | Token region differs from registry region | Use the same `--region` in both halves of the command |
 
 ## Cleanup (cost control)
