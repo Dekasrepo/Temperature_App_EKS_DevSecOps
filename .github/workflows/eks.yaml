@@ -88,7 +88,7 @@ jobs:
       - name: Scan container image with Trivy
         uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: ${{ env.IMAGE_URI }}
+          image-ref: ${{ steps.image.outputs.uri }}
           format: table
           exit-code: "1"
           ignore-unfixed: true
